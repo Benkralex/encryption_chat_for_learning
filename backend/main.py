@@ -16,19 +16,36 @@ from Connection import *
 from Encryption import *
 
 connections: list[Connection] = []
+mitm_connection: Connection = None
 
-async def broadcast_message(sender: Connection, message: str):
-    message = message.replace("%name%", sender.name)
-    log(f"Broadcasting message from {sender.name}: {message}", LOG_FILE)
+async def broadcast_message(sender: Connection, message: str, bypass_mitm: bool = False, prefix: str = ""):
+    global mitm_connection
+    if mitm_connection and sender != mitm_connection and not bypass_mitm:
+        try:
+            # Send raw message to MitM without prefix (so JSON remains valid)
+            await mitm_connection.conSocket.send(f"/intercepted_msg {sender.name} | {message}")
+        except Exception as e:
+            log(f"Failed to send intercepted message to MitM: {e}", LOG_FILE)
+        return
+
+    final_message = (prefix + message).replace("%name%", sender.name)
+    log(f"Broadcasting message from {sender.name}: {final_message}", LOG_FILE)
     for conn in connections:
         if conn != sender:
-            await conn.conSocket.send(message)
+            try:
+                await conn.conSocket.send(final_message)
+            except Exception as e:
+                log(f"Failed to broadcast to {conn.name}: {e}", LOG_FILE)
 
 async def send_public_keys(connection: Connection):
     for conn in connections:
         if conn != connection:
             for key in conn.public_keys:
-                await connection.conSocket.send(f"/public_key {conn.name} | {key.key_name} | {key.key_str}")
+                try:
+                    await connection.conSocket.send(f"/public_key {conn.name} | {key.key_name} | {key.key_str}")
+                except Exception as e:
+                    log(f"Failed to send public keys to {connection.name}: {e}", LOG_FILE)
+                    return # If sending fails, stop trying for this connection
 
 async def register_connection(websocket) -> Connection:
     name = ""
@@ -37,13 +54,37 @@ async def register_connection(websocket) -> Connection:
     return connection
 
 async def handle_leave_command(connection: Connection):
-    connections.remove(connection)
-    if connection.name != "":
-        await broadcast_message(connection, "%name% hat den Chat verlassen")
-        log(f"{connection.name} disconnected.", LOG_FILE)
-    else:
-        log(f"Unnamed connection disconnected.", LOG_FILE)
-    await connection.conSocket.close()
+    global mitm_connection
+    if connection == mitm_connection:
+        mitm_connection = None
+        log("MitM disconnected.", LOG_FILE)
+
+    if connection in connections:
+        connections.remove(connection)
+        if connection.name != "":
+            # Broadcast key removal for all keys of this user
+            for key in connection.public_keys:
+                if mitm_connection and connection != mitm_connection:
+                    try:
+                        await mitm_connection.conSocket.send(f"/intercepted_remove_key {connection.name} | {key.key_name} | {key.key_str}")
+                    except:
+                        pass
+                else:
+                    for conn in connections:
+                        try:
+                            await conn.conSocket.send(f"/public_key_removed {connection.name} | {key.key_name} | {key.key_str}")
+                        except:
+                            pass
+
+            await broadcast_message(connection, "%name% hat den Chat verlassen")
+            log(f"{connection.name} disconnected.", LOG_FILE)
+        else:
+            log(f"Unnamed connection disconnected.", LOG_FILE)
+    
+    try:
+        await connection.conSocket.close()
+    except:
+        pass
 
 async def handle_set_name(connection: Connection, name: str) -> bool:
     if any(conn.name == name for conn in connections):
@@ -56,19 +97,28 @@ async def handle_set_name(connection: Connection, name: str) -> bool:
     await connection.conSocket.send(f"/name_set")
     return True
 
-async def handle_add_public_key(connection: Connection, key_name: str, key_str: str):
+async def handle_add_public_key(connection: Connection, key_name: str, key_str: str, bypass_mitm: bool = False):
     new_key = Key(key_str, key_name)
     connection.public_keys.append(new_key)
     log(f"Received public key from {connection.name}: {key_name} | {key_str}", LOG_FILE)
     
+    global mitm_connection
+    if mitm_connection and connection != mitm_connection and not bypass_mitm:
+        try:
+            await mitm_connection.conSocket.send(f"/intercepted_key {connection.name} | {key_name} | {key_str}")
+        except Exception as e:
+            log(f"Failed to send intercepted key to MitM: {e}", LOG_FILE)
+        return
+
     # Broadcast the new key to all other connections
     for conn in connections:
         if conn != connection:
-            await conn.conSocket.send(f"/public_key {connection.name} | {key_name} | {key_str}")
+            try:
+                await conn.conSocket.send(f"/public_key {connection.name} | {key_name} | {key_str}")
+            except Exception as e:
+                log(f"Failed to send public key to {conn.name}: {e}", LOG_FILE)
 
-    await send_public_keys(connection)
-
-async def handle_remove_public_key(connection: Connection, key_str: str):
+async def handle_remove_public_key(connection: Connection, key_str: str, bypass_mitm: bool = False):
     key_to_remove = None
     for key in connection.public_keys:
         if key.key_str == key_str:
@@ -77,13 +127,25 @@ async def handle_remove_public_key(connection: Connection, key_str: str):
     if key_to_remove:
         connection.public_keys.remove(key_to_remove)
         log(f"Removed public key from {connection.name}: {key_to_remove.key_name} | {key_to_remove.key_str}", LOG_FILE)
+
+        global mitm_connection
+        if mitm_connection and connection != mitm_connection and not bypass_mitm:
+            try:
+                await mitm_connection.conSocket.send(f"/intercepted_remove_key {connection.name} | {key_to_remove.key_name} | {key_to_remove.key_str}")
+            except Exception as e:
+                log(f"Failed to send intercepted key removal to MitM: {e}", LOG_FILE)
+            return
+
         # Broadcast removal to all other connections
         for conn in connections:
             if conn != connection:
-                await conn.conSocket.send(f"/public_key_removed {connection.name} | {key_to_remove.key_name} | {key_to_remove.key_str}")
-        await send_public_keys(connection)
+                try:
+                    await conn.conSocket.send(f"/public_key_removed {connection.name} | {key_to_remove.key_name} | {key_to_remove.key_str}")
+                except Exception as e:
+                    log(f"Failed to send public key removal to {conn.name}: {e}", LOG_FILE)
 
 async def handle_websocket(websocket):
+    send_conn = None
     try:
         send_conn = await register_connection(websocket)
         log(f"New connection established.", LOG_FILE)
@@ -94,15 +156,77 @@ async def handle_websocket(websocket):
                 new_name = message[6:].strip()
                 if send_conn.name == "":
                     if not (await handle_set_name(send_conn, new_name)):
-                        await handle_leave_command(send_conn)
+                        # If name is taken, we disconnect them? 
+                        # The original code called handle_leave_command here.
+                        # We can just return, and finally will handle cleanup.
+                        return 
                     else:
+                        await send_public_keys(send_conn)
+                continue
+
+            if message == "/join_mitm":
+                global mitm_connection
+                if mitm_connection is None:
+                    mitm_connection = send_conn
+                    await send_conn.conSocket.send("/mitm_joined")
+                    log(f"MitM joined: {send_conn.name}", LOG_FILE)
+                else:
+                    await send_conn.conSocket.send("/mitm_taken")
+                continue
+
+            if message.startswith("/mitm_forward_msg "):
+                if send_conn == mitm_connection:
+                    try:
+                        parts = message.split(" ", 1)[1].split(" | ", 1)
+                        orig_name = parts[0]
+                        msg_content = parts[1]
+                        
+                        orig_conn = next((c for c in connections if c.name == orig_name), None)
+                        
+                        if orig_conn:
+                            await broadcast_message(orig_conn, msg_content, bypass_mitm=True, prefix="%name%: ")
+                        else:
+                            # Fallback: Manual broadcast
+                            for conn in connections:
+                                if conn != mitm_connection:
+                                    await conn.conSocket.send(f"{orig_name}: {msg_content}")
+                    except Exception as e:
+                        log(f"Error in mitm_forward_msg: {e}", LOG_FILE)
+                continue
+
+            if message.startswith("/mitm_forward_key "):
+                if send_conn == mitm_connection:
+                    try:
+                        parts = message.split(" ", 1)[1].split(" | ", 2)
+                        orig_name = parts[0]
+                        key_name = parts[1]
+                        key_str = parts[2]
+                        
                         for conn in connections:
-                            await send_public_keys(conn)
+                            if conn != mitm_connection:
+                                await conn.conSocket.send(f"/public_key {orig_name} | {key_name} | {key_str}")
+                    except Exception as e:
+                        log(f"Error in mitm_forward_key: {e}", LOG_FILE)
+                continue
+
+            if message.startswith("/mitm_remove_key "):
+                if send_conn == mitm_connection:
+                    try:
+                        parts = message.split(" ", 1)[1].split(" | ", 2)
+                        orig_name = parts[0]
+                        key_name = parts[1]
+                        key_str = parts[2]
+                        
+                        for conn in connections:
+                            if conn != mitm_connection:
+                                await conn.conSocket.send(f"/public_key_removed {orig_name} | {key_name} | {key_str}")
+                    except Exception as e:
+                        log(f"Error in mitm_remove_key: {e}", LOG_FILE)
                 continue
 
             if message == "/leave" or message == "/quit" or message == "/exit" or message == "/disconnect":
-                await handle_leave_command(send_conn)
-                continue
+                # Break the loop, finally will handle cleanup
+                break
 
             if send_conn.name == "":
                 await websocket.send("/set_name_first")
@@ -122,11 +246,14 @@ async def handle_websocket(websocket):
                 await handle_remove_public_key(send_conn, key_str)
                 continue
 
-            await broadcast_message(send_conn, "%name%: " + message)
+            await broadcast_message(send_conn, message, prefix="%name%: ")
     except ConnectionClosed:
-        await handle_leave_command(send_conn)
+        pass
     except Exception as e:
         log(f"Error: {e}", LOG_FILE)
+    finally:
+        if send_conn:
+            await handle_leave_command(send_conn)
 
 async def main():
     async with serve(handle_websocket, SERVER_HOST, SERVER_PORT):
