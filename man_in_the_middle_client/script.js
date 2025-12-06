@@ -519,6 +519,17 @@ function renderRealKeys() {
 themeToggle.addEventListener("click", () => {
     document.body.classList.toggle("dark-mode");
     const isDark = document.body.classList.contains("dark-mode");
-    document.getElementById("dark_icon").style.display = isDark ? "none" : "block";
-    document.getElementById("light_icon").style.display = isDark ? "block" : "none";
+    document.getElementById("light_icon").style.display = isDark ? "none" : "block";
+    document.getElementById("dark_icon").style.display = isDark ? "block" : "none";
+    localStorage.setItem("theme", isDark ? "dark" : "light");
+    
+    // Re-render keys to update colors (if needed)
+    renderRealKeys();
 });
+
+// Theme beim Start laden
+if (localStorage.getItem("theme") === "dark") {
+    document.body.classList.add("dark-mode");
+    document.getElementById("light_icon").style.display = "none";
+    document.getElementById("dark_icon").style.display = "block";
+}
